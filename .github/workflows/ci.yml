@@ -1,0 +1,36 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [20, 22]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm install --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Smoke test the built server
+        shell: bash
+        run: |
+          PORT=3199 DATA_DIR="$RUNNER_TEMP/cr-data" node dist/src/server/index.js &
+          sleep 2
+          curl -fsS http://127.0.0.1:3199/api/health
+          curl -fsS http://127.0.0.1:3199/ | grep -q "CodeReview AI"
+          curl -fsS -X POST -H 'content-type: application/json' -d '{"source":"sample"}' http://127.0.0.1:3199/api/reviews | grep -q '"score":22'
+          kill %1
+      - name: CLI review of the sample project
+        shell: bash
+        run: |
+          node dist/src/cli.js samples/kaarikala-api --format json | grep -q '"score": 22'
+          node dist/src/cli.js samples/kaarikala-api --fail-under 50 > /dev/null && exit 1 || test $? -eq 1
