@@ -36,7 +36,9 @@ export function enclosingFn(n: ts.Node): ts.FunctionLikeDeclaration | undefined 
 export const lineOf = (ctx: Ctx, pos: number): number => ctx.sf.getLineAndCharacterOfPosition(pos).line + 1;
 
 export function applyEdits(text: string, edits: Edit[]): string {
-  const sorted = [...edits].sort((a, b) => b.start - a.start || b.end - a.end);
+  const seen = new Set<string>();
+  const unique = edits.filter((e) => { const k = `${e.start}:${e.end}:${e.text}`; if (seen.has(k)) return false; seen.add(k); return true; });
+  const sorted = unique.sort((a, b) => b.start - a.start || b.end - a.end);
   let out = text;
   let limit = Infinity;
   for (const e of sorted) {
@@ -48,6 +50,7 @@ export function applyEdits(text: string, edits: Edit[]): string {
 }
 
 function makeFix(ctx: Ctx, edits: Edit[], autoApply = true): Fix {
+  if (ctx.text.includes("\r\n")) edits = edits.map((x) => ({ ...x, text: x.text.replace(/\r?\n/g, "\r\n") })); // keep the file's line endings
   const e = edits[0];
   const ls = ctx.text.lastIndexOf("\n", e.start - 1) + 1;
   let le = ctx.text.indexOf("\n", e.end);
@@ -73,7 +76,11 @@ function flattenConcat(n: ts.Expression, out: ts.Expression[] = []): ts.Expressi
 }
 const isTextLit = (n: ts.Node): n is ts.StringLiteral | ts.NoSubstitutionTemplateLiteral => ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n);
 
-/** Rewrites "…'" + x + "'" or `…${x}` into ("… ?", [x]). Returns undefined if the shape is not understood. */
+/**
+ * Rewrites "…'" + x + "'" or `…${x}` into ("… ?", [x]). Returns undefined whenever a bound parameter would change
+ * the meaning of the query: a value embedded inside a larger quoted string (LIKE '%x%') or used as an identifier
+ * (ORDER BY ${col}, FROM ${table}). Those cases are still reported, but need a manual change.
+ */
 function parameterise(arg: ts.Expression): { sql: string; params: string[] } | undefined {
   const parts: ({ lit: string } | { expr: string })[] = [];
   if (ts.isTemplateExpression(arg)) {
@@ -82,11 +89,22 @@ function parameterise(arg: ts.Expression): { sql: string; params: string[] } | u
   } else {
     for (const o of flattenConcat(arg)) parts.push(isTextLit(o) ? { lit: o.text } : { expr: o.getText() });
   }
+  // merge neighbouring literals so quote checks see the whole text
+  const merged: typeof parts = [];
+  for (const p of parts) { const last = merged[merged.length - 1]; if ("lit" in p && last && "lit" in last) last.lit += p.lit; else merged.push({ ...p }); }
   const params: string[] = [];
   let sql = "";
-  for (const p of parts) { if ("lit" in p) sql += p.lit; else { sql += "?"; params.push(p.expr); } }
-  sql = sql.replace(/(['"`])\?\1/g, "?");
-  if (/['"`]/.test(sql.replace(/\?/g, "")) && /\?['"`]|['"`]\?/.test(sql)) return undefined;
+  for (let i = 0; i < merged.length; i++) {
+    const p = merged[i];
+    if ("lit" in p) { sql += p.lit; continue; }
+    const prev = sql, next = (merged[i + 1] as { lit?: string } | undefined)?.lit ?? "";
+    const q = /['"`]$/.test(prev) && next[0] === prev.slice(-1) ? prev.slice(-1) : "";
+    if (q) { sql = prev.slice(0, -1) + "?"; (merged[i + 1] as { lit: string }).lit = next.slice(1); params.push(p.expr); continue; }
+    const open = (prev.match(/'/g) ?? []).length % 2 === 1 || (prev.match(/"/g) ?? []).length % 2 === 1;
+    const ident = /\b(from|join|into|update|table|(order|group)\s+by)\s*$/i.test(prev) || /\b(order|group)\s+by\b[^?]*,\s*$/i.test(prev);
+    if (open || ident) return undefined;
+    sql += "?"; params.push(p.expr);
+  }
   return { sql, params };
 }
 
@@ -315,7 +333,23 @@ const domXss: Rule = (ctx, n, out) => {
   }));
 };
 
-export const RULES: Rule[] = [sqlInjection, plaintextPassword, missingValidation, unsafeDefaultRole, unhandledPromise, noPagination, nPlusOne, hardcodedSecret, emptyCatch, looseEquality, dynamicCode, domXss];
+const jsxXss: Rule = (ctx, n, out) => {
+  if (!ts.isJsxAttribute(n) || n.name.getText() !== "dangerouslySetInnerHTML") return;
+  const v = n.initializer;
+  if (v && ts.isJsxExpression(v) && v.expression && ts.isObjectLiteralExpression(v.expression)) {
+    const html = v.expression.properties.find((p) => ts.isPropertyAssignment(p) && p.name.getText() === "__html") as ts.PropertyAssignment | undefined;
+    if (html && isTextLit(html.initializer)) return;
+  }
+  out.push(mk(ctx, n, {
+    rule: "dom-xss", title: "Untrusted value rendered with dangerouslySetInnerHTML", severity: "high", category: "security", agent: "frontend",
+    message: "React inserts this value as raw HTML without escaping.",
+    why: "A value containing <img onerror=…> runs script in the visitor's session (cross-site scripting). Render text normally, or sanitise the HTML first.",
+    refs: [{ label: "React docs: dangerouslySetInnerHTML", url: "https://react.dev/reference/react-dom/components/common#dangerously-setting-the-inner-html" }, { label: "CWE-79", url: "https://cwe.mitre.org/data/definitions/79.html" }],
+    testName: "escapes markup in user content",
+  }));
+};
+
+export const RULES: Rule[] = [jsxXss, sqlInjection, plaintextPassword, missingValidation, unsafeDefaultRole, unhandledPromise, noPagination, nPlusOne, hardcodedSecret, emptyCatch, looseEquality, dynamicCode, domXss];
 
 export function complexity(fn: ts.Node): number {
   let c = 1;

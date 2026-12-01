@@ -17,9 +17,11 @@ test("sample project: the seeded bugs are all found, exactly once", () => {
   assert.ok(!findings.some((f) => f.file.endsWith("routes/users.js")), "the clean route file must have no findings");
 });
 
-test("findings are ordered critical first and ids are sequential", () => {
+test("findings are ordered critical first and ids are unique and stable", () => {
   const { findings } = analyze(loadSample());
-  assert.deepEqual(findings.map((f) => f.id), findings.map((_, i) => `BUG-${String(i + 1).padStart(2, "0")}`));
+  assert.equal(new Set(findings.map((f) => f.id)).size, findings.length);
+  assert.ok(findings.every((f) => /^BUG-[0-9A-F]{5}(-\d+)?$/.test(f.id)));
+  assert.deepEqual(analyze(loadSample()).findings.map((f) => f.id), findings.map((f) => f.id), "same input, same ids");
   assert.equal(findings[0].severity, "critical");
   assert.equal(findings.at(-1)!.severity, "medium");
 });
@@ -88,7 +90,7 @@ test("applying every automatic fix leaves valid code and only the manual finding
   const r = runReview("t", input(files));
   const out = applyFixes(files, r.findings);
   assert.equal(out.applied.length, 8);
-  assert.deepEqual(out.skipped, ["BUG-08"]);
+  assert.deepEqual(out.skipped, r.findings.filter((f) => !f.fix?.autoApply).map((f) => f.id));
   for (const f of out.files) {
     const sf = ts.createSourceFile(f.path, f.content, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
     assert.equal((sf as unknown as { parseDiagnostics: unknown[] }).parseDiagnostics.length, 0, `${f.path} must still parse`);
@@ -146,7 +148,52 @@ test("review profile limits the findings to its category", () => {
   const files = loadSample();
   const sec = runReview("t", { ...input(files), profile: "Security" });
   assert.ok(sec.findings.length > 0 && sec.findings.every((f) => f.category === "security"));
-  assert.deepEqual(sec.findings.map((f) => f.id), sec.findings.map((_, i) => `BUG-${String(i + 1).padStart(2, "0")}`));
+  const full = runReview("t", input(files));
+  for (const f of sec.findings) assert.equal(full.findings.find((x) => x.rule === f.rule)?.id, f.id, "ids do not depend on the profile");
   const perf = runReview("t", { ...input(files), profile: "Performance" });
   assert.deepEqual(perf.findings.map((f) => f.rule).sort(), ["n-plus-one", "no-pagination"]);
+});
+
+test("regression: a value inside a larger quoted string or used as an identifier gets no unsafe auto-fix", () => {
+  const like = analyze(one(`async function s(q){ return db.query("SELECT * FROM p WHERE name LIKE '%" + q + "%'"); }`)).findings[0];
+  assert.equal(like.rule, "sql-injection");
+  assert.equal(like.fix, undefined, "'%?%' would silently match nothing");
+  const order = analyze(one("async function s(c){ return db.query(`SELECT * FROM t WHERE a = 1 ORDER BY ${c}`); }")).findings[0];
+  assert.equal(order.fix, undefined, "identifiers cannot be bound");
+  const table = analyze(one("async function s(t){ return db.query(`SELECT * FROM ${t} WHERE a = 1`); }")).findings[0];
+  assert.equal(table.fix, undefined);
+});
+
+test("regression: fixing several passwords in one file adds the bcrypt import once", () => {
+  const files = one(`async function a(d){ return {password: d.password}; }\nasync function b(d){ return {password: d.pw}; }`);
+  const out = applyFixes(files, analyze(files).findings).files[0].content;
+  assert.equal(out.match(/import bcrypt/g)?.length, 1);
+  assert.equal(analyze([{ path: "a.js", content: out }]).findings.length, 0);
+});
+
+test("regression: a file that does not parse is reported, not shown as clean", () => {
+  const f = analyze(one("function ( {{{")).findings;
+  assert.deepEqual(f.map((x) => x.rule), ["parse-error"]);
+  assert.equal(f[0].fix, undefined);
+});
+
+test("regression: fixes keep CRLF line endings", () => {
+  const files = one("async function f(d){\r\n  return {password: d.password};\r\n}\r\n");
+  const out = applyFixes(files, analyze(files).findings).files[0].content;
+  assert.ok(!/(^|[^\r])\n/.test(out), "no bare LF introduced");
+});
+
+test("dangerouslySetInnerHTML with dynamic content is flagged; constants are not", () => {
+  assert.deepEqual(rules(`export const X = () => <div dangerouslySetInnerHTML={{__html: a}} />;`, "x.tsx"), ["dom-xss"]);
+  assert.deepEqual(rules(`export const X = () => <div dangerouslySetInnerHTML={{__html: "<b>hi</b>"}} />;`, "x.tsx"), []);
+});
+
+test("regression: ids survive fixes of other findings, so a stale id never hits a different finding", () => {
+  const files = loadSample();
+  const r = runReview("t", input(files));
+  const sql = r.findings.find((f) => f.rule === "sql-injection")!;
+  const secret = r.findings.find((f) => f.rule === "hardcoded-secret")!;
+  const afterSecret = runReview("t", input(applyFixes(files, [secret]).files));
+  assert.equal(afterSecret.findings.find((f) => f.rule === "sql-injection")?.id, sql.id);
+  assert.ok(!afterSecret.findings.some((f) => f.id === secret.id));
 });

@@ -84,12 +84,15 @@ export function createApp(opts: AppOptions): Server {
       } else { files = filesOf(b.files); label = `${files.length} uploaded file(s)`; }
       if (!files.some((f) => isCode(f.path))) throw bad("no JavaScript or TypeScript files to review");
       const name = str(b, "name", 1, 80, kind === "sample" ? SAMPLE_META.name : "Untitled review");
-      const input: ReviewInput = { name, brief: str(b, "brief", 0, 2000, ""), projectType: str(b, "projectType", 0, 60, "Web application"), profile: str(b, "profile", 1, 40, "Full review"), priority: str(b, "priority", 0, 40, "Balanced"),
+      const input: ReviewInput = { name, brief: str(b, "brief", 0, 2000, ""), projectType: str(b, "projectType", 0, 60, "Web application"), profile: ["Full review", "Security", "Performance"].includes(String(b.profile ?? "Full review")) ? String(b.profile ?? "Full review") : (() => { throw bad("profile must be Full review, Security or Performance"); })(), priority: str(b, "priority", 0, 40, "Balanced"),
         stack: Array.isArray(b.stack) ? b.stack.filter((s): s is string => typeof s === "string").slice(0, 12) : [], source: { kind, label, branch }, files };
       const r = runReview(store.newId(name), input);
       store.save(r);
       return json(res, 201, r);
     }
+    // Receive the body BEFORE loading the review so that load → modify → save has no await in between;
+    // otherwise two concurrent fix requests start from the same files and the second erases the first.
+    const pre = m === "POST" && path[2] === "fix" ? parse(await raw(req)) : {};
     const r = review(path[1]);
     const act = path[2];
     if (m === "GET" && !act) return json(res, 200, r);
@@ -108,11 +111,11 @@ export function createApp(opts: AppOptions): Server {
     if (m === "GET" && act === "tests") { res.writeHead(200, { "content-type": "application/json" }); return void res.end(JSON.stringify(r.tests)); }
 
     if (m === "POST" && act === "fix") {
-      const b = parse(await raw(req));
+      const b = pre;
       const ids = b.all === true ? r.findings.map((f) => f.id) : Array.isArray(b.ids) ? b.ids.filter((x): x is string => typeof x === "string") : [];
       if (!ids.length) throw bad("pass { ids: [...] } or { all: true }");
       const chosen = r.findings.filter((f) => ids.includes(f.id));
-      if (chosen.length !== new Set(ids).size) throw bad("unknown finding id");
+      if (chosen.length !== new Set(ids).size) throw bad("unknown or already fixed finding id: reload the review");
       const out = applyFixes(r.files, chosen);
       if (!out.applied.length) throw bad("none of those findings has an automatic fix");
       const next = runReview(r.id, { name: r.name, brief: r.brief, projectType: r.projectType, profile: r.profile, stack: r.stack, priority: r.priority, source: r.source, files: out.files }, new Date(r.createdAt));
@@ -123,7 +126,9 @@ export function createApp(opts: AppOptions): Server {
   }
 
   function serveStatic(res: ServerResponse, pathname: string) {
-    const rel = normalize(decodeURIComponent(pathname)).replace(/^([/\\])+/, "");
+    let decoded: string;
+    try { decoded = decodeURIComponent(pathname); } catch { res.writeHead(400); return void res.end("bad request"); }
+    const rel = normalize(decoded).replace(/^([/\\])+/, "");
     let file = join(webDir, rel || "index.html");
     if (!file.startsWith(webDir)) { res.writeHead(403); return void res.end("forbidden"); }
     if (!existsSync(file) || statSync(file).isDirectory()) file = join(webDir, "index.html");

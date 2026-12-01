@@ -9,13 +9,14 @@ import { createApp } from "../src/server/app.js";
 import type { Fetch } from "../src/github/bot.js";
 
 let dir: string; let base: string; let close: () => void;
+let patch = "@@ -1,1 +1,1 @@\n-old line\n+async function f(e){ return db.query(\"SELECT * FROM u WHERE e = '\" + e + \"'\"); }";
 const calls: { url: string; method?: string; body?: string }[] = [];
 
 const b64 = (s: string) => Buffer.from(s).toString("base64");
 const fakeFetch: Fetch = async (url, init) => {
   calls.push({ url, method: init?.method, body: init?.body });
   const ok = (data: unknown) => ({ ok: true, status: 200, json: async () => data, text: async () => JSON.stringify(data) });
-  if (url.endsWith("/pulls/7/files?per_page=100")) return ok([{ filename: "src/user.js", status: "modified" }, { filename: "README.md", status: "modified" }, { filename: "src/old.js", status: "removed" }]);
+  if (url.endsWith("/pulls/7/files?per_page=100")) return ok([{ filename: "src/user.js", status: "modified", patch }, { filename: "README.md", status: "modified" }, { filename: "src/old.js", status: "removed" }]);
   if (url.includes("/contents/src/user.js")) return ok({ encoding: "base64", content: b64(`async function f(e){ return db.query("SELECT * FROM u WHERE e = '" + e + "'"); }\n`) });
   if (url.endsWith("/pulls/7/reviews")) return ok({ id: 1 });
   if (url.endsWith("/repos/acme/shop")) return ok({ default_branch: "main" });
@@ -112,4 +113,34 @@ test("dashboard returns labelled sample stats plus real runs", async () => {
   assert.equal(d.demo.reviews, 247);
   assert.ok(d.yours >= 3);
   assert.ok(d.recent.length <= 6);
+});
+
+test("webhook: findings outside the diff are summarised, never posted inline (GitHub would reject the review)", async () => {
+  patch = "@@ -10,2 +10,2 @@\n context\n-old\n+changed elsewhere";
+  const body = JSON.stringify(event);
+  calls.length = 0;
+  const res = await post("/api/github/webhook", body, { "x-hub-signature-256": sign(body), "x-github-event": "pull_request" });
+  assert.equal(res.status, 200);
+  assert.equal(((await res.json()) as { commented: number }).commented, 0);
+  const posted = JSON.parse(calls.find((c) => c.method === "POST")!.body!);
+  assert.deepEqual(posted.comments, []);
+  assert.equal(posted.event, "COMMENT", "pre-existing issues must not block the PR");
+  assert.match(posted.body, /outside the changed lines/);
+});
+
+test("malformed URLs and bad profile values return 4xx, never 500", async () => {
+  assert.equal((await fetch(base + "/%E0%A4%A")).status, 400);
+  assert.equal((await fetch(base + "/..%2f..%2fetc%2fpasswd")).status < 500, true);
+  assert.equal((await post("/api/reviews", { source: "sample", profile: "Everything" })).status, 400);
+  assert.equal((await post("/api/reviews", { source: "sample", profile: "Security" })).status, 201);
+});
+
+test("regression: concurrent fix requests do not lose each other's changes", async () => {
+  const r = await (await post("/api/reviews", { source: "sample" })).json() as { id: string; findings: { id: string; fix?: { autoApply: boolean } }[] };
+  const fixable = r.findings.filter((f) => f.fix?.autoApply);
+  const rs = await Promise.all(fixable.map((f) => post(`/api/reviews/${r.id}/fix`, { ids: [f.id] })));
+  assert.ok(rs.every((x) => x.status === 200), "every request succeeds against its own finding");
+  const fin = await (await fetch(`${base}/api/reviews/${r.id}`)).json() as { findings: { rule: string }[]; score: number };
+  assert.deepEqual(fin.findings.map((f) => f.rule), ["n-plus-one"]);
+  assert.equal(fin.score, 91);
 });

@@ -47,6 +47,12 @@ export function analyzeFile(file: SourceFile, asyncNames: Set<string>): FileResu
   const raw: Raw[] = [];
   const visit = (n: ts.Node) => { for (const r of RULES) r(ctx, n, raw); ts.forEachChild(n, visit); };
   visit(sf);
+  const diags = (sf as unknown as { parseDiagnostics: ts.DiagnosticWithLocation[] }).parseDiagnostics;
+  if (diags.length) {
+    const d = diags[0], line = sf.getLineAndCharacterOfPosition(d.start).line + 1;
+    raw.push({ rule: "parse-error", title: "File could not be parsed", severity: "medium", category: "quality", agent: "intake", file: file.path, line, lines: [line],
+      message: `Syntax error: ${ts.flattenDiagnosticMessageText(d.messageText, " ")}. Rules may miss problems in this file.`, why: "A file that does not parse cannot be fully reviewed (and will not run). Fix the syntax first, then re-run the review.", refs: [] });
+  }
   const functions = collectFunctions(ctx);
   highComplexity(ctx, functions, raw);
   return { file: file.path, findings: raw, functions, lines: file.content.split("\n").length };
@@ -68,11 +74,28 @@ function group(raws: Raw[]): Raw[] {
   return [...map.values()];
 }
 
+/**
+ * Finding ids are derived from rule + file + function, not from the position in the list, so an id stays valid
+ * after other findings are fixed. (Sequential ids shifted after every fix: a stale browser tab or a concurrent
+ * request could then apply the fix of a different finding.)
+ */
+export function withIds(raws: Raw[]): Finding[] {
+  const used = new Set<string>();
+  return raws.map((r) => {
+    let h = 0x811c9dc5;
+    for (const ch of `${r.rule}|${r.file}|${r.fn ?? ""}`) { h ^= ch.charCodeAt(0); h = Math.imul(h, 0x01000193) >>> 0; }
+    let id = `BUG-${h.toString(16).toUpperCase().padStart(8, "0").slice(0, 5)}`;
+    for (let n = 2; used.has(id); n++) id = `BUG-${h.toString(16).toUpperCase().padStart(8, "0").slice(0, 5)}-${n}`;
+    used.add(id);
+    return { ...r, id };
+  });
+}
+
 export function analyze(files: SourceFile[]): { findings: Finding[]; functions: import("./types.js").FnInfo[]; lines: number } {
   const asyncNames = asyncFunctionNames(files);
   const results = files.filter((f) => isCode(f.path) && !isTestFile(f.path)).map((f) => analyzeFile(f, asyncNames));
   const raws = group(results.flatMap((r) => r.findings)).sort((a, b) => ORDER[a.severity] - ORDER[b.severity] || a.file.localeCompare(b.file) || a.line - b.line);
-  const findings: Finding[] = raws.map((r, i) => ({ ...r, id: `BUG-${String(i + 1).padStart(2, "0")}` }));
+  const findings = withIds(raws);
   return { findings, functions: results.flatMap((r) => r.functions), lines: results.reduce((s, r) => s + r.lines, 0) };
 }
 
@@ -96,7 +119,7 @@ const clock = (s: number) => `00:${String(Math.floor(s / 60)).padStart(2, "0")}:
 export function runReview(id: string, input: ReviewInput, now = new Date()): Review {
   const all = analyze(input.files);
   const only = input.profile === "Security" ? "security" : input.profile === "Performance" ? "performance" : undefined;
-  const findings = only ? all.findings.filter((f) => f.category === only).map((f, i) => ({ ...f, id: `BUG-${String(i + 1).padStart(2, "0")}` })) : all.findings;
+  const findings = only ? all.findings.filter((f) => f.category === only) : all.findings;
   const { functions, lines } = all;
   const codeFiles = input.files.filter((f) => isCode(f.path) && !isTestFile(f.path));
   const hasTestFiles = input.files.some((f) => isTestFile(f.path));
