@@ -19,7 +19,8 @@ const bad = (m: string) => new HttpError(400, m);
 function raw(req: IncomingMessage): Promise<string> {
   return new Promise((ok, fail) => {
     const chunks: Buffer[] = []; let size = 0;
-    req.on("data", (c: Buffer) => { size += c.length; if (size > MAX_BODY) { fail(new HttpError(413, "body too large")); req.destroy(); } else chunks.push(c); });
+    let over = false; // keep draining (and discarding) the upload so the 413 response can be delivered instead of a reset connection
+    req.on("data", (c: Buffer) => { size += c.length; if (over) return; if (size > MAX_BODY) { over = true; chunks.length = 0; fail(new HttpError(413, "body too large")); } else chunks.push(c); });
     req.on("end", () => ok(Buffer.concat(chunks).toString("utf8")));
     req.on("error", fail);
   });
